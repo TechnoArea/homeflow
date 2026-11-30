@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f16">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HomeFlow">
+<meta name="description" content="HomeFlow · Everything your home needs.">
+<title>HomeFlow</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="bg" aria-hidden="true"><i class="b1"></i><i class="b2"></i></div>
+
+<!-- Intro: primera apertura de cada día; un toque la salta -->
+<div id="intro" hidden>
+  <div class="glow g1"></div><div class="glow g2"></div>
+  <div class="mark"><img src="assets/logo.webp" alt="Techno Area"><div class="shine"></div></div>
+  <div class="iname"><span>HomeFlow</span></div>
+  <div class="itag">Everything your home needs.</div>
+  <div class="credit" id="credit"></div>
+  <div class="iby">DESIGNED BY TECHNO AREA</div>
+</div>
+
+<main id="view" tabindex="-1"></main>
+
+<nav id="tabs" hidden></nav>
+<div id="sheet-root"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
