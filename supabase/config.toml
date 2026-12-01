@@ -1,0 +1,5 @@
+project_id = "homeflow"
+
+[functions.homeflow-intelligence]
+# Auth is verified by the function against Supabase Auth for both signing-key types.
+verify_jwt = false
