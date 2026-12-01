@@ -265,3 +265,42 @@ button.row:active,.as-btn:active{background:rgba(255,255,255,.05)}
 .cr-line b{font-weight:600}
 .login-credit{margin-top:6px}
 .login-credit b{color:var(--ink);font-weight:600}
+
+/* Barcode confirmation, measured pantry stock and saved meal plans */
+.scan-manual:not([hidden]) {
+  position: absolute;
+  top: 30%;
+  left: 50%;
+  width: min(90vw, 380px);
+  transform: translateX(-50%);
+  display: grid;
+  gap: 10px;
+  z-index: 1;
+}
+.scan-manual input { background: var(--bg, #10141d); }
+.check-field { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.label-editor > summary { cursor: pointer; padding-block: 10px; }
+.sheet .field[hidden] { display: none; }
+.check-field input { width: 20px; height: 20px; flex: none; }
+.product-evidence, .product-actions, .menu-list { display: grid; gap: 8px; margin-block: 8px; }
+.product-photo { display: block; max-width: min(100%, 250px); height: 144px; object-fit: contain; border-radius: 12px; }
+.product-thumb { object-fit: cover; }
+.nutrition-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin-block: 8px; }
+.nutrition-grid dd { margin: 0; font-weight: 650; }
+.nutrition-grid dt, .nutrition-grid small { font-size: .8rem; }
+.meal-buttons, .feature-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.meal-buttons .btn, .feature-actions .btn { flex: 1 1 135px; }
+.feature-actions { margin-block: 8px 12px; }
+.meal-replenish ul, .nutrition-sources { padding-inline-start: 20px; }
+.nutrition-sources { overflow-wrap: anywhere; }
+.recipe-need { display: block; opacity: .88; }
+#recipe-print { display: none; }
+
+@media print {
+  body { color: #000; background: #fff; overflow: visible !important; }
+  body.printing-recipe > :not(#recipe-print) { display: none !important; }
+  #recipe-print { display: block; color: #000; padding: 0; max-width: 100%; font: 11pt/1.45 system-ui, sans-serif; }
+  #recipe-print h1, #recipe-print h3 { break-after: avoid; }
+  #recipe-print li, #recipe-print .nutrition-grid { break-inside: avoid; }
+  #recipe-print .muted, #recipe-print a { color: #000; }
+}
