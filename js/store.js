@@ -3,13 +3,14 @@
 // El op_id hace que la misma operación nunca se aplique dos veces aunque se reintente.
 import { createClient } from '../vendor/supabase.js';
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { daysFrom, localDate } from '../supabase/functions/homeflow-intelligence/planner.js';
 
 export const sb = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'hf_auth' }
 });
 
 const uuid = () => crypto.randomUUID();
-const today = () => new Date().toLocaleDateString('en-CA'); // AAAA-MM-DD en hora local
+const today = localDate;
 
 // ---------- IndexedDB mínimo ----------
 const idb = (() => {
@@ -31,7 +32,7 @@ const idb = (() => {
     set: (k, v) => tx('kv', 'readwrite', s => s.put(v, k)),
     clear: () => Promise.all([tx('kv', 'readwrite', s => s.clear()), tx('outbox', 'readwrite', s => s.clear())]),
     outAll: () => tx('outbox', 'readonly', s => s.getAll()),
-    outPut: op => tx('outbox', 'readwrite', s => s.put(op)),
+    outPut: ops => tx('outbox', 'readwrite', s => { for (const op of ops) s.put(op); }),
     outDel: id => tx('outbox', 'readwrite', s => s.delete(id))
   };
 })();
@@ -40,7 +41,7 @@ const idb = (() => {
 export const S = {
   user: null, member: null, household: null,
   stores: [], taxes: [], products: [], barcodes: [], prices: [], inventory: [],
-  period: null, items: [], expenses: [],
+  period: null, items: [], expenses: [], meals: [],
   online: navigator.onLine, pending: 0, ready: false
 };
 const listeners = new Set();
@@ -52,7 +53,7 @@ function emit() {
 }
 const persist = () => idb.set('snapshot', {
   member: S.member, household: S.household, stores: S.stores, taxes: S.taxes, products: S.products,
-  barcodes: S.barcodes, prices: S.prices, inventory: S.inventory, period: S.period, items: S.items, expenses: S.expenses
+  barcodes: S.barcodes, prices: S.prices, inventory: S.inventory, period: S.period, items: S.items, expenses: S.expenses, meals: S.meals
 }).catch(() => {});
 
 // ---------- Consultas de ayuda ----------
@@ -70,20 +71,28 @@ export function latestPrice(productId, storeId) {
   const pick = arr => arr.sort((a, b) => (b.observed_on || '').localeCompare(a.observed_on || ''))[0];
   return pick(ps.filter(p => p.store_id === storeId)) || pick([...ps]) || null;
 }
-export function itemEstimate(item) {
-  const p = productById(item.product_id); if (!p) return 0;
+function itemQuote(item) {
+  const p = productById(item.product_id);
+  if (!p) return null;
   const store = item.store_id || p.default_store_id;
-  const lp = latestPrice(p.id, store); if (!lp) return 0;
+  const lp = latestPrice(p.id, store);
+  if (!lp) return null;
   return Math.round(Number(item.quantity) * Number(lp.price) * (1 + taxRate(p, store) / 100) * 100) / 100;
 }
+export function itemEstimate(item) { return itemQuote(item) ?? 0; }
 export function invFor(productId) { return S.inventory.find(i => i.product_id === productId); }
 export function summary() {
   const budget = Number(S.period?.budget || 0);
   const live = S.expenses.filter(e => !e.exclude_from_household);
   const confirmed = sum(live.filter(e => e.kind === 'confirmed'));
   const estimated = sum(live.filter(e => e.kind === 'estimated' && !e.superseded_by));
-  const listTotal = S.items.filter(i => i.status === 'needed' || i.status === 'in_cart').reduce((a, i) => a + itemEstimate(i), 0);
-  return { budget, confirmed, estimated, spent: confirmed + estimated, remaining: budget - confirmed - estimated, listTotal };
+  const pendingQuotes = S.items.filter(i => i.status === 'needed' || i.status === 'in_cart').map(itemQuote);
+  const spendingCents = Math.round((confirmed + estimated) * 100);
+  const remainingCents = Math.round(budget * 100) - spendingCents;
+  const listCents = pendingQuotes.reduce((total, price) => total + Math.round((price ?? 0) * 100), 0);
+  const listUnpriced = pendingQuotes.filter(price => price === null).length;
+  return { budget, confirmed, estimated, spent: spendingCents / 100, remaining: remainingCents / 100,
+    listTotal: listCents / 100, afterList: (remainingCents - listCents) / 100, listUnpriced };
 }
 const sum = arr => arr.reduce((a, e) => a + Number(e.amount ?? amountOf(e)), 0);
 const amountOf = e => Math.round(Number(e.quantity) * Number(e.unit_price) * (1 + Number(e.tax_rate_pct) / 100) * 100) / 100;
@@ -91,8 +100,8 @@ const amountOf = e => Math.round(Number(e.quantity) * Number(e.unit_price) * (1 
 // ---------- Carga ----------
 export async function loadSnapshot() {
   const snap = await idb.get('snapshot').catch(() => null);
-  if (snap) { Object.assign(S, snap); S.ready = !!S.household; }
-  S.pending = (await idb.outAll().catch(() => [])).length;
+  if (snap?.member?.user_id && snap.member.user_id === S.user?.id) { Object.assign(S, snap); S.ready = !!S.household; }
+  S.pending = (await idb.outAll().catch(() => [])).filter(belongsToCurrentUser).length;
   emit();
 }
 
@@ -100,8 +109,10 @@ async function q(promise) { const { data, error } = await promise; if (error) th
 
 export async function refresh() {
   if (!S.user) return;
-  const member = (await q(sb.from('household_members').select('*').eq('user_id', S.user.id).order('created_at').limit(1)))[0];
-  if (!member) { S.member = null; S.household = null; S.ready = true; emit(); return; }
+  const userId = S.user.id;
+  const member = (await q(sb.from('household_members').select('*').eq('user_id', userId).order('created_at').limit(1)))[0];
+  if (S.user?.id !== userId) return;
+  if (!member) { S.meals = []; S.member = null; S.household = null; S.ready = true; emit(); return; }
   const hid = member.household_id;
   const [household, stores, taxes, products, barcodes, prices, inventory, period] = await Promise.all([
     q(sb.from('households').select('*').eq('id', hid).single()),
@@ -120,10 +131,41 @@ export async function refresh() {
       q(sb.from('expense_transactions').select('*').eq('period_id', period.id).order('created_at', { ascending: false }))
     ]);
   }
+  if (S.user?.id !== userId) return;
+  if (S.household?.id !== hid) S.meals = [];
   Object.assign(S, { member, household, stores, taxes, products, barcodes, prices, inventory, period, items, expenses, ready: true });
   // Las operaciones que todavía no han subido se vuelven a aplicar encima de lo que llegó del servidor
-  for (const op of await idb.outAll()) applyLocal(op);
+  for (const op of sortOps(await idb.outAll())) {
+    if (belongsToCurrentUser(op)) applyLocal(op);
+  }
   persist(); emit();
+  refreshMeals().catch(() => {});
+}
+
+// A missing 002 migration must not prevent the existing views from loading.
+export async function refreshMeals() {
+  if (!S.household || !S.user) return;
+  const scope = S.household.id;
+  const user = S.user.id;
+  const dates = daysFrom(today(), 7);
+  const meals = await q(sb.from('hf_meals').select('*').eq('household_id', scope)
+    .gte('meal_date', dates[0]).lte('meal_date', dates[6]));
+  if (S.household?.id !== scope || S.user?.id !== user) return;
+  S.meals = meals;
+  persist(); emit();
+}
+
+export function approveMeal(meal) {
+  return q(sb.rpc('hf_approve_meal', { p_household: hid(), p_date: meal.meal_date, p_slot: meal.slot, p_revision: meal.revision }));
+}
+
+export async function intelligence(body) {
+  const { data, error } = await sb.functions.invoke('homeflow-intelligence', { body });
+  if (error) {
+    const detail = await error.context?.json?.().catch(() => null);
+    throw new Error(detail?.error || 'service_unavailable');
+  }
+  return data;
 }
 
 // ---------- Sesión ----------
@@ -132,7 +174,11 @@ export async function initAuth(onChange) {
   S.user = data.session?.user || null;
   sb.auth.onAuthStateChange((_e, session) => {
     const was = S.user?.id; S.user = session?.user || null;
-    if (was !== S.user?.id) onChange();
+    if (was !== S.user?.id) {
+      Object.assign(S, { member: null, household: null, stores: [], taxes: [], products: [], barcodes: [],
+        prices: [], inventory: [], period: null, items: [], expenses: [], meals: [], ready: false, pending: 0 });
+      queueMicrotask(onChange);
+    }
   });
   return S.user;
 }
@@ -147,7 +193,7 @@ export async function signUp(email, password) {
 }
 export async function signOut() {
   await sb.auth.signOut(); await idb.clear();
-  Object.assign(S, { user: null, member: null, household: null, stores: [], taxes: [], products: [], barcodes: [], prices: [], inventory: [], period: null, items: [], expenses: [], ready: false, pending: 0 });
+  Object.assign(S, { user: null, member: null, household: null, stores: [], taxes: [], products: [], barcodes: [], prices: [], inventory: [], period: null, items: [], expenses: [], meals: [], ready: false, pending: 0 });
   emit();
 }
 export async function afterLogin() { try { await sb.rpc('accept_invites'); } catch {} }
@@ -156,7 +202,18 @@ export async function afterLogin() { try { await sb.rpc('accept_invites'); } cat
 // op = { op_id, table, type: insert|update|delete|upsert, row?, id?, patch?, onConflict? }
 const COLL = { shopping_list_items: 'items', expense_transactions: 'expenses', inventory: 'inventory', products: 'products', product_barcodes: 'barcodes', price_observations: 'prices' };
 
+const sortOps = ops => ops.sort((a, b) => a.at.localeCompare(b.at)
+  || (a.rank || 0) - (b.rank || 0) || (a.batch || '').localeCompare(b.batch || '')
+  || (a.position || 0) - (b.position || 0));
+const belongsToCurrentUser = op => !op.owner || (op.owner === S.user?.id && op.household === S.household?.id);
+
 function applyLocal(op) {
+  if (op.type === 'scan_product') {
+    for (const [table, row] of Object.entries(op.rows)) {
+      if (row) applyLocal({ table, type: 'insert', row });
+    }
+    return;
+  }
   const key = COLL[op.table]; if (!key) return;
   const arr = S[key];
   if (op.type === 'insert' || op.type === 'upsert') {
@@ -169,44 +226,75 @@ function applyLocal(op) {
   }
 }
 
+let lastEnqueued = 0;
+let lastRank = 0;
 async function enqueue(...ops) {
-  for (const op of ops) {
-    op.op_id ||= uuid(); op.at = new Date().toISOString();
-    applyLocal(op); await idb.outPut(op);
+  const time = Date.now();
+  lastRank = time === lastEnqueued ? lastRank + 1 : 0;
+  lastEnqueued = time;
+  const at = new Date(time).toISOString();
+  const batch = uuid();
+  ops.forEach((op, position) => Object.assign(op, {
+    op_id: op.op_id || uuid(), at, batch, position, rank: lastRank, owner: me(), household: hid()
+  }));
+  for (const op of ops) applyLocal(op);
+  try { await idb.outPut(ops); }
+  catch (error) {
+    if (navigator.onLine) void refresh().catch(() => {});
+    throw error;
   }
-  S.pending = (await idb.outAll()).length;
+  S.pending = (await idb.outAll()).filter(belongsToCurrentUser).length;
   persist(); emit(); flush();
 }
 
 let flushing = false;
 export async function flush() {
-  if (flushing || !S.user || !navigator.onLine) return;
+  if (flushing || !S.user || !S.household || !navigator.onLine) return;
+  const user = S.user.id;
+  const household = S.household.id;
+  let reconcile = false;
   flushing = true;
   try {
-    const ops = (await idb.outAll()).sort((a, b) => a.at.localeCompare(b.at));
-    for (const op of ops) {
-      const tbl = sb.from(op.table);
-      let res;
-      if (op.type === 'insert') res = await tbl.upsert(op.row, { onConflict: 'id', ignoreDuplicates: true });
-      else if (op.type === 'upsert') res = await tbl.upsert(op.row, { onConflict: op.onConflict || 'id' });
-      else if (op.type === 'update') res = await tbl.update(op.patch).eq('id', op.id);
-      else if (op.type === 'delete') res = await tbl.delete().eq('id', op.id);
-      if (res?.error) {
-        // Errores de datos (duplicado, permiso) no se arreglan reintentando: se descarta y se avisa
-        const permanent = ['23505', '23503', '23514', '42501', 'PGRST116'].includes(res.error.code);
-        if (!permanent) break;
-        console.warn('HomeFlow: operación descartada', op, res.error);
-        window.dispatchEvent(new CustomEvent('hf-sync-error', { detail: res.error.message }));
+    while (navigator.onLine && S.user?.id === user && S.household?.id === household) {
+      const ops = sortOps((await idb.outAll()).filter(belongsToCurrentUser));
+      if (!ops.length) break;
+      for (const op of ops) {
+        if (!navigator.onLine || S.user?.id !== user || S.household?.id !== household) return;
+        const tbl = sb.from(op.table);
+        let res;
+        if (op.type === 'scan_product') res = await sb.rpc('hf_scan_product', {
+          p_product: op.rows.products, p_barcode: op.rows.product_barcodes,
+          p_inventory: op.rows.inventory, p_price: op.rows.price_observations || null
+        });
+        else if (op.type === 'insert') res = await tbl.upsert(op.row, { onConflict: 'id', ignoreDuplicates: true });
+        else if (op.type === 'upsert') res = await tbl.upsert(op.row, { onConflict: op.onConflict || 'id' });
+        else if (op.type === 'update') res = await tbl.update(op.patch).eq('id', op.id);
+        else if (op.type === 'delete') res = await tbl.delete().eq('id', op.id);
+        if (res?.error) {
+          // Permanent data errors should leave the queue so unrelated changes can sync.
+          if (!['23505', '23503', '23514', '42501', 'PGRST116'].includes(res.error.code)) return;
+          console.warn('HomeFlow: operación descartada', op.table, res.error.code);
+          window.dispatchEvent(new CustomEvent('hf-sync-error', { detail: res.error.message }));
+          reconcile = true;
+        }
+        if (op.table === 'expense_transactions' && op.type === 'insert') reconcile = true;
+        await idb.outDel(op.op_id);
       }
-      await idb.outDel(op.op_id);
     }
-  } catch (e) { console.warn('HomeFlow sync', e); }
+  } catch (error) { console.warn('HomeFlow sync', error); }
   finally {
-    S.pending = (await idb.outAll()).length; flushing = false; emit();
+    flushing = false;
+    S.pending = (await idb.outAll().catch(() => [])).filter(belongsToCurrentUser).length;
+    if (reconcile && S.user?.id === user && S.household?.id === household) await refresh().catch(() => {});
+    emit();
   }
 }
 
-window.addEventListener('online', () => { S.online = true; emit(); flush().then(refresh); });
+window.addEventListener('online', () => {
+  S.online = true;
+  emit();
+  flush().then(refresh).catch(() => {});
+});
 window.addEventListener('offline', () => { S.online = false; emit(); });
 setInterval(() => { if (S.pending) flush(); }, 20000);
 
@@ -217,8 +305,8 @@ export function startRealtime() {
   const hid = S.household.id;
   const again = () => { clearTimeout(rtTimer); rtTimer = setTimeout(() => { if (!flushing) refresh().catch(() => {}); }, 600); };
   channel = sb.channel('hf-' + hid);
-  for (const table of ['shopping_list_items', 'inventory', 'expense_transactions', 'price_observations', 'budget_periods']) {
-    channel.on('postgres_changes', { event: '*', schema: 'public', table, filter: `household_id=eq.${hid}` }, again);
+  for (const table of ['shopping_list_items', 'inventory', 'expense_transactions', 'price_observations', 'budget_periods', 'products', 'product_barcodes', 'hf_meals']) {
+    channel.on('postgres_changes', { event: '*', schema: 'public', table, filter: `household_id=eq.${hid}` }, table === 'hf_meals' ? () => refreshMeals().catch(() => {}) : again);
   }
   channel.subscribe();
 }
@@ -231,14 +319,18 @@ const me = () => S.user.id;
 /** Pone un producto en la lista de la semana (o lo reactiva si ya estaba). */
 export async function addToList(productId, { source = 'manual', quantity, priority = 'essential', planned = true } = {}) {
   const p = productById(productId); if (!p || !S.period) return;
-  const existing = S.items.find(i => i.product_id === productId);
+  let existing = S.items.find(i => i.product_id === productId);
+  const scope = S.period.id;
+  const listId = existing?.id || await stableId(scope + ':shopping:' + productId);
+  if (scope !== S.period?.id) return;
+  existing ||= S.items.find(i => i.product_id === productId);
   if (existing) {
     if (existing.status === 'needed' || existing.status === 'in_cart') return existing;
     await enqueue({ table: 'shopping_list_items', type: 'update', id: existing.id, patch: { status: 'needed', source } });
     return existing;
   }
   const row = {
-    id: uuid(), op_id: uuid(), household_id: hid(), period_id: S.period.id, product_id: productId,
+    id: listId, op_id: uuid(), household_id: hid(), period_id: scope, product_id: productId,
     store_id: p.default_store_id, quantity: quantity ?? Number(p.default_qty || 1), status: 'needed',
     priority, planned, source, requested_by: me()
   };
@@ -247,7 +339,7 @@ export async function addToList(productId, { source = 'manual', quantity, priori
 }
 
 export async function removeFromList(item) {
-  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated');
+  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated' && !e.superseded_by);
   const ops = [];
   if (ex) ops.push({ table: 'expense_transactions', type: 'delete', id: ex.id });
   ops.push({ table: 'shopping_list_items', type: 'delete', id: item.id });
@@ -256,7 +348,7 @@ export async function removeFromList(item) {
 
 export async function updateItem(item, patch) {
   const ops = [{ table: 'shopping_list_items', type: 'update', id: item.id, patch }];
-  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated');
+  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated' && !e.superseded_by);
   if (ex && patch.quantity) ops.push({ table: 'expense_transactions', type: 'update', id: ex.id, patch: { quantity: patch.quantity, amount: undefined } });
   await enqueue(...ops);
 }
@@ -270,7 +362,7 @@ export async function toggleClaim(item) {
 export async function toggleBought(item) {
   const p = productById(item.product_id); if (!p) return;
   const store = item.store_id || p.default_store_id;
-  const existing = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated');
+  const existing = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated' && !e.superseded_by);
   if (item.status === 'bought') {
     const ops = [{ table: 'shopping_list_items', type: 'update', id: item.id, patch: { status: 'needed' } }];
     if (existing) ops.push({ table: 'expense_transactions', type: 'delete', id: existing.id });
@@ -289,7 +381,10 @@ export async function toggleBought(item) {
   });
   // Al comprarlo, en la cocina queda "Hay"
   const inv = invFor(p.id);
-  if (inv) ops.push({ table: 'inventory', type: 'update', id: inv.id, patch: { status: 'available', updated_by: me(), updated_at: new Date().toISOString() } });
+  const patch = { status: 'available', quantity: null, quantity_known: false, updated_by: me(), updated_at: new Date().toISOString() };
+  if (inv) ops.push({ table: 'inventory', type: 'update', id: inv.id, patch });
+  else ops.push({ table: 'inventory', type: 'insert', row: { ...patch, id: uuid(), household_id: hid(),
+    product_id: p.id, location: p.storage_location || 'pantry' } });
   ops.push({ table: 'inventory_movements', type: 'insert', row: { id: uuid(), op_id: uuid(), household_id: hid(), product_id: p.id, kind: 'purchase', quantity: Number(item.quantity), reason: 'shopping', created_by: me() } });
   await enqueue(...ops);
 }
@@ -303,7 +398,7 @@ export async function setShelfPrice(item, price) {
     pack_qty: p.package_size || null, pack_unit: p.package_unit || null, source: 'shelf', observed_on: today(), created_by: me()
   };
   const ops = [{ table: 'price_observations', type: 'insert', row }];
-  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated');
+  const ex = S.expenses.find(e => e.shopping_item_id === item.id && e.kind === 'estimated' && !e.superseded_by);
   // amount es columna calculada en la base; localmente se borra y se recalcula con cantidad × precio
   if (ex) ops.push({ table: 'expense_transactions', type: 'update', id: ex.id, patch: { unit_price: Number(price), amount: undefined } });
   await enqueue(...ops);
@@ -315,38 +410,95 @@ export async function setStock(productId, status) {
   let inv = invFor(productId);
   const now = new Date().toISOString();
   const ops = [];
-  if (inv) ops.push({ table: 'inventory', type: 'update', id: inv.id, patch: { status, updated_by: me(), updated_at: now } });
+  if (inv) ops.push({ table: 'inventory', type: 'update', id: inv.id, patch: {
+    status, updated_by: me(), updated_at: now,
+    ...(status === 'out' || inv.status === 'out' ? { quantity: null, quantity_known: false } : {})
+  } });
   else ops.push({ table: 'inventory', type: 'insert', row: { id: uuid(), household_id: hid(), product_id: productId, location: p.storage_location || 'pantry', status, updated_by: me(), updated_at: now } });
   if (status === 'out') ops.push({ table: 'inventory_movements', type: 'insert', row: { id: uuid(), op_id: uuid(), household_id: hid(), product_id: productId, kind: 'ran_out', reason: 'kitchen', created_by: me() } });
   await enqueue(...ops);
   if (status === 'out' || status === 'low') await addToList(productId, { source: 'kitchen', priority: status === 'out' ? 'essential' : 'convenient' });
 }
 
-/** "Se acabó" con el escáner. */
-export async function ranOutByCode(code) {
-  const bc = S.barcodes.find(b => b.code === code);
-  if (!bc) return null;
-  await setStock(bc.product_id, 'out');
-  const it = S.items.find(i => i.product_id === bc.product_id);
-  if (it && it.source !== 'scan' && it.status === 'needed') await updateItem(it, { source: 'scan' });
-  return productById(bc.product_id);
+export function productForCode(code) {
+  const unpadded = s => s.replace(/^0+(?=\d{6})/, '');
+  const bc = S.barcodes.find(b => b.code === code)
+    || S.barcodes.find(b => unpadded(b.code) === unpadded(code));
+  return bc ? productById(bc.product_id) : null;
+}
+
+export async function setHabitual(productId, isStaple) {
+  if (!productById(productId)) return;
+  await enqueue({ table: 'products', type: 'update', id: productId, patch: { is_staple: isStaple } });
+}
+
+export async function saveNutritionLabel(productId, nutritionLabel) {
+  if (!productById(productId)) return;
+  await enqueue({ table: 'products', type: 'update', id: productId, patch: { nutrition_label: nutritionLabel } });
+}
+
+export async function saveOpenFoodFacts(productId, facts) {
+  const product = productForCode(facts.code);
+  if (!product || product.id !== productId || product.open_food_facts) return;
+  await enqueue({ table: 'products', type: 'update', id: productId, patch: { open_food_facts: facts } });
+}
+
+export async function skipPendingItem(item) {
+  if (!item || !['needed', 'in_cart'].includes(item.status)) return;
+  await updateItem(item, { status: 'skipped', claimed_by: null, claimed_at: null });
+}
+
+export async function setInventoryQuantity(product, inventory, quantity, unit) {
+  const status = quantity === 0 ? 'out' : quantity === null ? (inventory?.status || 'unknown')
+    : ['low', 'expiring'].includes(inventory?.status) ? inventory.status : 'available';
+  const patch = { quantity, unit: quantity === null ? null : unit, quantity_known: quantity !== null,
+    status, updated_by: me(), updated_at: new Date().toISOString() };
+  await enqueue(inventory ? { table: 'inventory', type: 'update', id: inventory.id, patch }
+    : { table: 'inventory', type: 'insert', row: { ...patch, id: uuid(), household_id: hid(),
+      product_id: product.id, location: product.storage_location || 'pantry' } });
+  if (quantity === 0) await addToList(product.id, { source: 'kitchen' });
 }
 
 export async function linkBarcode(productId, code) {
+  const known = productForCode(code);
+  if (known) return known.id === productId;
   await enqueue({ table: 'product_barcodes', type: 'insert', row: { id: uuid(), household_id: hid(), product_id: productId, code } });
+  return true;
+}
+
+async function stableId(key) {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)));
+  hash[6] = (hash[6] & 15) | 128;
+  hash[8] = (hash[8] & 63) | 128;
+  const hex = Array.from(hash.slice(0, 16), b => b.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
 
 export async function createProduct(f) {
+  const code = f.code;
+  if (code && productForCode(code)) return productForCode(code);
+  const scope = hid();
+  const scanId = code ? await stableId(scope + ':barcode:' + code.replace(/^0+(?=\d{6})/, '')) : null;
+  const inventoryId = scanId ? await stableId(scanId + ':inventory') : uuid();
+  if (S.household?.id !== scope) throw new Error('household_changed');
+  if (code && productForCode(code)) return productForCode(code);
   const row = {
-    id: uuid(), household_id: hid(), name: f.name.trim(), brand: f.brand || null, category: f.category || 'Otros',
+    id: scanId || uuid(), household_id: hid(), name: f.name.trim(), brand: f.brand?.trim() || null, category: f.category || 'Otros',
     package_label: f.package_label || null, default_store_id: f.store_id || null, tax_category: f.tax_category || 'food',
     budget_category: f.budget_category || 'food', is_staple: !!f.is_staple, default_qty: 1,
     storage_location: f.storage_location || 'pantry', sort_order: 9000
   };
+  if (f.nutrition_label) row.nutrition_label = f.nutrition_label;
+  if (f.facts) Object.assign(row, { open_food_facts: f.facts, package_size: f.facts.packageSize,
+    package_unit: f.facts.packageUnit });
   const ops = [{ table: 'products', type: 'insert', row }];
-  if (f.price) ops.push({ table: 'price_observations', type: 'insert', row: { id: uuid(), household_id: hid(), product_id: row.id, store_id: row.default_store_id, price: Number(f.price), source: 'shelf', observed_on: today(), created_by: me() } });
-  ops.push({ table: 'inventory', type: 'insert', row: { id: uuid(), household_id: hid(), product_id: row.id, location: row.storage_location, status: 'unknown', updated_by: me() } });
-  await enqueue(...ops);
+  if (f.price !== '' && f.price != null && row.default_store_id) ops.push({ table: 'price_observations', type: 'insert', row: { id: uuid(), household_id: hid(), product_id: row.id, store_id: row.default_store_id, price: Number(f.price), source: 'shelf', observed_on: today(), created_by: me() } });
+  ops.push({ table: 'inventory', type: 'insert', row: { id: inventoryId, household_id: hid(), product_id: row.id, location: row.storage_location, status: 'unknown', updated_by: me() } });
+  if (code) {
+    const rows = Object.fromEntries(ops.map(op => [op.table, op.row]));
+    rows.product_barcodes = { id: uuid(), household_id: hid(), product_id: row.id, code };
+    await enqueue({ table: 'products', type: 'scan_product', rows });
+  } else await enqueue(...ops);
   return row;
 }
 

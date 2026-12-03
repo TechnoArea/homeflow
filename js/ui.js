@@ -22,10 +22,23 @@ export function toast(msg, ms = 2200) {
   clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove('show'), ms);
 }
 
+const openSheets = new Set();
+export function closeSheets() { for (const close of openSheets) close(true); }
+
 /** Hoja que sube desde abajo, estilo iOS. Devuelve { el, close }. */
 export function sheet(title, body, { onClose, tall = false } = {}) {
   const root = document.getElementById('sheet-root');
-  const close = () => { wrap.classList.remove('open'); setTimeout(() => wrap.remove(), 260); onClose?.(); document.removeEventListener('keydown', esc); };
+  let closed = false;
+  const close = (immediate = false) => {
+    if (closed) return;
+    closed = true;
+    openSheets.delete(close);
+    wrap.classList.remove('open');
+    if (immediate === true) wrap.remove();
+    else setTimeout(() => wrap.remove(), 260);
+    onClose?.();
+    document.removeEventListener('keydown', esc);
+  };
   const esc = e => { if (e.key === 'Escape') close(); };
   const panel = h('div', { class: 'sheet' + (tall ? ' tall' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('div', { class: 'grab' }),
@@ -33,9 +46,10 @@ export function sheet(title, body, { onClose, tall = false } = {}) {
     h('div', { class: 'sheet-body' }, body));
   const wrap = h('div', { class: 'sheet-wrap', onclick: e => { if (e.target === wrap) close(); } }, panel);
   root.append(wrap);
-  requestAnimationFrame(() => wrap.classList.add('open'));
+  openSheets.add(close);
+  requestAnimationFrame(() => { if (!closed) wrap.classList.add('open'); });
   document.addEventListener('keydown', esc);
-  setTimeout(() => panel.querySelector('input,button.primary')?.focus(), 280);
+  setTimeout(() => { if (!closed) panel.querySelector('input,button.primary')?.focus(); }, 280);
   return { el: panel, close };
 }
 
