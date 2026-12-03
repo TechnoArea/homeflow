@@ -187,7 +187,10 @@ export async function signIn(email, password) {
   await sb.rpc('accept_invites');
 }
 export async function signUp(email, password) {
-  const { data, error } = await sb.auth.signUp({ email, password }); if (error) throw error;
+  const { data, error } = await sb.auth.signUp({
+    email, password, options: { emailRedirectTo: 'https://technoarea.github.io/homeflow/' }
+  });
+  if (error) throw error;
   if (data.session) await sb.rpc('accept_invites');
   return !!data.session;
 }
