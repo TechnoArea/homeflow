@@ -2,7 +2,7 @@ import { h, sheet, toast } from './ui.js';
 import { getLang, money, shortDate, t } from './i18n.js';
 import * as D from './store.js';
 import { SUPABASE_URL } from './config.js';
-import { allocateMeals, daysFrom, expectedSlots, localDate, MEAL_PLANS, METRICS } from '../supabase/functions/homeflow-intelligence/planner.js';
+import { allocateMeals, catalogFor, daysFrom, expectedSlots, localDate, MEAL_PLANS, METRICS } from '../supabase/functions/homeflow-intelligence/planner.js';
 
 const { S } = D;
 const quantity = ({ amount, unit }) => `${new Intl.NumberFormat(getLang(), { maximumFractionDigits: 3 }).format(amount)} ${t('unit_' + unit)}`;
@@ -209,6 +209,52 @@ export function menuPlanner(initialDays = 7, initialServings = 3, scope = 'house
   const schoolDay = scope !== 'school_lunch' || expectedSlots([start], [], MEAL_PLANS.school_lunch).length > 0;
   const budget = h('div');
   const results = h('div', { class: 'menu-list' });
+  const stockChoices = h('div', { class: 'list' });
+  const stockDescription = h('p', { class: 'muted small' });
+  const stockSearch = h('input', { type: 'search', placeholder: t('search'), 'aria-label': t('search'),
+    oninput: () => drawStockHelp() });
+  const stockHelp = h('section', { class: 'glass pad', hidden: true },
+    h('h3', {}, t('planner_confirm_food')), stockDescription, stockSearch, stockChoices);
+  const foodName = value => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  let savingStock = false;
+  let confirmedShortage = false;
+
+  function drawStockHelp() {
+    if (!focusProduct) return false;
+    const foods = S.products.filter(product => product.budget_category === 'food'
+      || (product.budget_category === 'stock_up' && product.tax_category === 'food'));
+    const catalog = catalogFor(foods, S.inventory, start, getLang(),
+      S.items.filter(item => item.product_id !== focusProduct.id));
+    const lowVariety = catalog.length < 2;
+    const dinnerApproved = S.meals.some(meal => meal.meal_date === start && meal.slot === 'dinner' && meal.approved_at);
+    stockHelp.hidden = dinnerApproved || (!lowVariety && !confirmedShortage);
+    if (stockHelp.hidden) return false;
+
+    stockDescription.textContent = t(lowVariety ? 'planner_need_companion' : 'planner_more_food');
+    const known = new Set(catalog.map(food => food.key));
+    const search = foodName(stockSearch.value.trim());
+    const options = foods.filter(product => {
+      const row = D.invFor(product.id);
+      return product.id !== focusProduct.id && !known.has('p:' + product.id)
+        && (!row?.expires_on || row.expires_on >= start) && foodName(product.name).includes(search);
+    }).slice(0, 6);
+    stockChoices.replaceChildren(...(options.length ? options.map(product =>
+      h('button', { class: 'row', disabled: savingStock, onclick: async () => {
+        if (savingStock || !belongs(user, household)) return;
+        const row = D.invFor(product.id);
+        if (row?.expires_on && row.expires_on < start) return;
+        const amount = row?.quantity_known && Number(row.quantity) > 0 ? Number(row.quantity) : null;
+        savingStock = true;
+        drawStockHelp();
+        try {
+          await D.setInventoryQuantity(product, row, amount, row?.unit, { confirmAvailable: true });
+          confirmedShortage = false;
+        } catch { toast(t('error')); }
+        finally { savingStock = false; draw(); }
+      } }, h('span', { class: 'row-main' }, product.name), h('span', { class: 'accent' }, t('have'))))
+      : [h('p', { class: 'muted small' }, t('not_found'))]));
+    return lowVariety;
+  }
   const photoObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
@@ -224,9 +270,10 @@ export function menuPlanner(initialDays = 7, initialServings = 3, scope = 'house
     status.textContent = key ? t(key) : '';
   }
   async function generate(days) {
-    if (generationInProgress || !S.online || S.pending || !schoolDay
-        || (family && !servings.reportValidity()) || !belongs(user, household)) return;
+    if (!belongs(user, household) || generationInProgress || !S.online || S.pending || !schoolDay
+        || (family && !servings.reportValidity()) || drawStockHelp()) return;
     generationInProgress = true;
+    confirmedShortage = false;
     range = days;
     draw(); showStatus('generating_menu');
     try {
@@ -240,7 +287,8 @@ export function menuPlanner(initialDays = 7, initialServings = 3, scope = 'house
         showStatus(result.saved ? 'planner_updated' : 'planner_complete');
       }
     } catch (error) {
-      showStatus(statusMessages[error.message] || 'planner_unavailable');
+      confirmedShortage = error.message === 'pantry_insufficient';
+      showStatus(confirmedShortage && focusProduct ? null : (statusMessages[error.message] || 'planner_unavailable'));
       if (belongs(user, household)) D.refreshMeals().catch(() => {});
     } finally {
       generationInProgress = false;
@@ -256,7 +304,9 @@ export function menuPlanner(initialDays = 7, initialServings = 3, scope = 'house
 
   function draw() {
     if (!belongs(user, household)) { s.close(); return; }
+    const needsCompanion = drawStockHelp();
     daily.disabled = weekly.disabled = generationInProgress || !S.online || S.pending > 0;
+    if (needsCompanion || savingStock) daily.disabled = true;
     hint.hidden = S.online && S.pending === 0;
     hint.textContent = t(S.online ? 'planner_pending' : 'planner_offline');
     if (!schoolDay) {
@@ -298,7 +348,7 @@ export function menuPlanner(initialDays = 7, initialServings = 3, scope = 'house
   let unsubscribe = () => {};
   const s = sheet(focusProduct ? focusProduct.name : t(title), [
     family ? h('label', { class: 'field' }, h('span', {}, t('family_servings')), servings) : null,
-    budget, focused ? daily : h('div', { class: 'meal-buttons' }, daily, weekly), hint, status,
+    focusProduct ? stockHelp : null, focused ? daily : h('div', { class: 'meal-buttons' }, daily, weekly), hint, status, budget,
     focused ? null : h('div', { class: 'chips' }, today, week), results
   ], { tall: true, onClose: () => { unsubscribe(); photoObserver?.disconnect(); } });
   unsubscribe = D.subscribe(draw);
