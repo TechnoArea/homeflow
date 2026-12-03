@@ -436,32 +436,60 @@ function stockRow(p, inv) {
 }
 
 function stockQuantitySheet(product) {
-  const locations = S.inventory.filter(row => row.product_id === product.id);
-  const location = h('select', { 'aria-label': t('location_label') }, (locations.length ? locations.map(row => row.location) : [product.storage_location || 'pantry'])
+  const isFood = product.budget_category === 'food' || (product.budget_category === 'stock_up' && product.tax_category === 'food');
+  const locations = () => S.inventory.filter(row => row.product_id === product.id);
+  const choices = locations().map(row => row.location);
+  const location = h('select', { 'aria-label': t('location_label') }, (choices.length ? choices : [product.storage_location || 'pantry'])
     .map(value => h('option', { value }, t(value === 'kitchen' ? 'kitchen_loc' : value))));
   const qty = h('input', { type: 'number', inputmode: 'decimal', min: '0', max: '999999999', step: '0.001' });
   const unit = h('select', { 'aria-label': t('measure_unit') }, ['g', 'kg', 'oz', 'lb', 'ml', 'l', 'fl_oz', 'gal', 'unit', 'pack'].map(value =>
     h('option', { value }, t('unit_' + value))));
+  const selected = () => locations().find(row => row.location === location.value);
+  const usable = (row, date) => !row?.expires_on || row.expires_on >= date;
+  const canCook = date => locations().some(row => ['available', 'low', 'expiring'].includes(row.status)
+    && usable(row, date) && (!row.quantity_known || Number(row.quantity) > 0));
+  let saving = false;
+
   function showQuantity() {
-    const row = locations.find(inv => inv.location === location.value);
+    const row = selected();
     qty.value = row?.quantity_known && row.quantity != null ? row.quantity : '';
     unit.value = row?.unit || product.package_unit || 'g';
   }
-  location.addEventListener('change', showQuantity); showQuantity();
-  const save = h('button', { class: 'btn primary wide', onclick: async () => {
-    if (!qty.reportValidity()) return;
-    save.disabled = true;
+
+  function showActions() {
+    const today = localDate();
+    const haveFood = canCook(today);
+    stockAction.hidden = !isFood || (!haveFood && !usable(selected(), today));
+    stockAction.textContent = t(haveFood ? 'cook_with_product' : 'confirm_on_hand');
+    stockAction.disabled = saving;
+    save.disabled = saving;
+    location.disabled = saving;
+  }
+
+  async function saveQuantity(confirmAvailable = false) {
+    if (saving || !qty.reportValidity()) return;
+    saving = true;
+    showActions();
     try {
-      await D.setInventoryQuantity(product, locations.find(inv => inv.location === location.value),
-        qty.value === '' ? null : qty.valueAsNumber, unit.value);
-      s.close(); toast(t('saved'));
+      const amount = qty.value === '' || (confirmAvailable && qty.valueAsNumber === 0) ? null : qty.valueAsNumber;
+      await D.setInventoryQuantity(product, selected(), amount, unit.value, { confirmAvailable });
+      if (confirmAvailable || (isFood && amount > 0)) showQuantity();
+      else s.close();
+      toast(t('saved'));
     } catch { toast(t('error')); }
-    finally { save.disabled = false; }
-  } }, t('save'));
-  const today = localDate();
-  const canCook = (product.budget_category === 'food' || (product.budget_category === 'stock_up' && product.tax_category === 'food'))
-    && locations.some(row => ['available', 'low', 'expiring'].includes(row.status)
-      && (!row.expires_on || row.expires_on >= today) && (!row.quantity_known || Number(row.quantity) > 0));
+    finally { saving = false; showActions(); }
+  }
+
+  const stockAction = h('button', { class: 'btn primary wide', onclick: () => {
+    const today = localDate();
+    if (canCook(today)) {
+      s.close();
+      menuPlanner(1, 3, 'family_dinner', product);
+    } else if (usable(selected(), today)) {
+      void saveQuantity(true);
+    }
+  } });
+  const save = h('button', { class: isFood ? 'btn wide' : 'btn primary wide', onclick: () => saveQuantity() }, t('save'));
   const habitual = h('button', { class: 'btn wide', onclick: async () => {
     const current = D.productById(product.id);
     try {
@@ -469,13 +497,14 @@ function stockQuantitySheet(product) {
       habitual.textContent = t(D.productById(product.id).is_staple ? 'unset_habitual' : 'set_habitual');
     } catch { toast(t('error')); }
   } }, t(product.is_staple ? 'unset_habitual' : 'set_habitual'));
-  const s = sheet(product.name, [field(t('location_label'), location), field(t('amount_optional'), qty),
+  const unsubscribe = D.subscribe(showActions);
+  const s = sheet(product.name, [isFood ? stockAction : null, field(t('location_label'), location), field(t('amount_optional'), qty),
     field(t('measure_unit'), unit), save,
-    canCook ? h('button', { class: 'btn wide', onclick: () => {
-      s.close();
-      menuPlanner(1, 3, 'family_dinner', product);
-    } }, t('cook_with_product')) : null,
-    h('button', { class: 'btn wide', onclick: () => { s.close(); productNutritionSheet(product); } }, t('product_nutrition')), habitual]);
+    h('button', { class: 'btn wide', onclick: () => { s.close(); productNutritionSheet(product); } }, t('product_nutrition')), habitual],
+    { onClose: unsubscribe });
+  location.addEventListener('change', () => { showQuantity(); showActions(); });
+  showQuantity();
+  showActions();
 }
 
 function offImage(facts, className, fallback) {

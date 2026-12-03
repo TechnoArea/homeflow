@@ -451,8 +451,9 @@ export async function skipPendingItem(item) {
   await updateItem(item, { status: 'skipped', claimed_by: null, claimed_at: null });
 }
 
-export async function setInventoryQuantity(product, inventory, quantity, unit) {
-  const status = quantity === 0 ? 'out' : quantity === null ? (inventory?.status || 'unknown')
+export async function setInventoryQuantity(product, inventory, quantity, unit, { confirmAvailable = false } = {}) {
+  const unknownStatus = confirmAvailable ? 'available' : (inventory?.status || 'unknown');
+  const status = quantity === 0 ? 'out' : quantity === null ? unknownStatus
     : ['low', 'expiring'].includes(inventory?.status) ? inventory.status : 'available';
   const patch = { quantity, unit: quantity === null ? null : unit, quantity_known: quantity !== null,
     status, updated_by: me(), updated_at: new Date().toISOString() };
