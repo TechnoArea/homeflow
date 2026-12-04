@@ -308,3 +308,13 @@ button.row:active,.as-btn:active{background:rgba(255,255,255,.05)}
   #recipe-print li, #recipe-print .nutrition-grid { break-inside: avoid; }
   #recipe-print .muted, #recipe-print a { color: #000; }
 }
+
+.receipt-form { display: grid; gap: 12px; }
+.receipt-form > :is(p, h3), .receipt-lines { margin: 0; }
+.receipt-field { display: grid; gap: 6px; }
+.receipt-field[hidden] { display: none; }
+.receipt-photo { width: 100%; max-height: 310px; object-fit: contain; border-radius: 12px; }
+.receipt-check { display: flex; align-items: center; gap: 10px; }
+.receipt-check input { width: auto; }
+.receipt-row { width: 100%; color: inherit; text-align: start; background: none; border: 0; }
+.receipt-lines { padding-inline-start: 22px; }

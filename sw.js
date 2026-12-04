@@ -1,8 +1,8 @@
 // HomeFlow service worker: la app abre sin internet; los datos van por Supabase y la cola offline.
-const VERSION = 'hf-v0.4.2';
+const VERSION = 'hf-v0.5.0';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
-  'js/app.js', 'js/config.js', 'js/i18n.js', 'js/store.js', 'js/ui.js', 'js/scanner.js', 'js/meals.js',
+  'js/app.js', 'js/config.js', 'js/i18n.js', 'js/store.js', 'js/ui.js', 'js/scanner.js', 'js/meals.js', 'js/receipts.js',
   'supabase/functions/homeflow-intelligence/planner.js', 'supabase/functions/homeflow-intelligence/usda.js',
   'supabase/functions/homeflow-intelligence/food-facts.js',
   'vendor/supabase.js', 'vendor/zxing.js',

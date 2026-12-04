@@ -4,6 +4,7 @@ import { h, icon, sheet, closeSheets, toast, confirmSheet, catThumb } from './ui
 import { APP_VERSION } from './config.js';
 import * as D from './store.js';
 import { S } from './store.js';
+import { openReceipts } from './receipts.js';
 import { scanBarcode } from './scanner.js';
 import { menuPlanner, recipeText, todayMeals } from './meals.js';
 import { labelNutrition, localDate, METRICS, productNutrition } from '../supabase/functions/homeflow-intelligence/planner.js';
@@ -193,7 +194,7 @@ function Home() {
       tile('scan', 'c-purple', t('scan_out'), t('scan_out_sub'), () => scanFlow({ emptyPackage: true })),
       tile('cart', 'c-blue', t('shop_mode'), needed.length ? `${needed.length} ${t('pending_items')}` : t('go_shopping'), () => { ui.shopMode = true; location.hash = 'shopping'; }),
       tile('calendar', 'c-purple', t('meal_planner'), t('plan_week'), () => menuPlanner(7)),
-      tile('receipt', 'c-blue', t('scan_receipt'), t('update_purchases'), () => soonSheet(t('scan_receipt'), t('scan_receipt_soon'))),
+      tile('receipt', 'c-blue', t('receipts'), t('update_purchases'), openReceipts),
       tile('clock', 'c-amber', t('rescue_food'), soon.length ? `${soon.length} ${t('expiring')}` : t('use_before'), () => alertsSheet(), soon.length ? ['bg-orange', soon.length] : null)),
     powered());
 }
@@ -205,7 +206,6 @@ function menuCard(ic, bg, scope) {
       h('div', { class: 'n' }, saved.length ? saved.map(m => recipeText(m.recipe.title)).join(' · ') : t('not_planned')),
       h('div', { class: 'ok' }, saved.length ? t('meal_planner') : t('tap_to_plan'))));
 }
-function soonSheet(title, text) { sheet(title, [h('p', {}, text), h('p', { class: 'muted small' }, t('coming_next'))]); }
 const powered = () => h('p', { class: 'powered' }, 'Powered by ', h('b', {}, 'TECHNO AREA'));
 function tile(ic, color, title, sub, onclick, badge) {
   return h('button', { class: 'glass tile', onclick }, icon(ic, color), h('b', {}, title), h('span', {}, sub),
@@ -744,10 +744,11 @@ async function scanFlow({ emptyPackage = false } = {}) {
 
 // ================= Presupuesto =================
 function Budget() {
-  if (!S.period) return h('section', {}, header(t('budget')));
+  const title = header(t('budget'), h('button', { class: 'btn', type: 'button', onclick: openReceipts }, t('receipts')));
+  if (!S.period) return h('section', {}, title);
   const s = D.summary();
   return h('section', {},
-    header(t('budget')),
+    title,
     weeklyBudget(),
     h('div', { class: 'stats' },
       h('div', { class: 'glass stat' }, h('b', {}, money(s.confirmed)), h('span', {}, t('confirmed'))),
